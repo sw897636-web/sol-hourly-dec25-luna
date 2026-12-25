@@ -79,6 +79,9 @@ class Bot:
         self.peak_gain = {}
         self.cooldown_until = {}
         self.pending_exit = set()
+        self.pending_exit_since = {}
+        self.prev_positions = {}
+        self.executed = 0
         self.order_count = 0
         self.loss_streak = 0
         self.peak_equity = 0
@@ -138,9 +141,22 @@ class Bot:
             positions[pos["symbol"]] = (int(pos["qty"]), int(pos["cost_quote_units"]))
         if equity > self.peak_equity:
             self.peak_equity = equity
+        # Count fills we can actually see (a symbol appearing is a buy
+        # fill, disappearing is a sell fill). The minimum-trades
+        # guardrail counts executed trades, so the trade floor below
+        # keys off this, not off how many orders we have sent: a
+        # rejected or unfilled order must not satisfy the floor.
+        for symbol in positions:
+            if symbol not in self.prev_positions:
+                self.executed += 1
+        for symbol in self.prev_positions:
+            if symbol not in positions:
+                self.executed += 1
+        self.prev_positions = dict(positions)
         if seq < self.warmup:
             return []
         elapsed = seq - self.warmup
+        force_floor = elapsed >= 58 and self.executed < 8
         feats = {}
         for symbol in self.symbols:
             f = self.features(symbol)
@@ -175,9 +191,19 @@ class Bot:
                 reason = True
             elif f is not None and hold >= 6 and f["r6"] < -0.018 and f["close"] < f["ema12"]:
                 reason = True
-            elif elapsed >= 56 and self.order_count < 8 and hold >= 6:
+            elif force_floor and hold >= 1:
+                # Late window and still short of the executed-trades
+                # floor: close what we hold so the round trip counts,
+                # whatever the order tally says.
                 reason = True
-            if reason and symbol not in self.pending_exit:
+            # A sell that has not filled by the next batch is resent,
+            # not forgotten: the position is still ours and still
+            # needs exiting, even if the trigger has since faded.
+            retry = (
+                symbol in self.pending_exit
+                and seq > self.pending_exit_since.get(symbol, seq)
+            )
+            if reason or retry:
                 orders.append({
                     "side": "sell",
                     "client_id": self.client_id(),
@@ -186,18 +212,21 @@ class Bot:
                     "max_slippage_bps": SELL_SLIPPAGE_BPS,
                 })
                 self.order_count += 1
-                self.pending_exit.add(symbol)
-                self.cooldown_until[symbol] = seq + COOLDOWN_BARS
                 held_after.discard(symbol)
-                if gain < 0:
-                    self.loss_streak += 1
-                else:
-                    self.loss_streak = 0
-                self.entry_seq.pop(symbol, None)
-                self.peak_gain.pop(symbol, None)
+                if not retry:
+                    self.pending_exit.add(symbol)
+                    self.pending_exit_since[symbol] = seq
+                    self.cooldown_until[symbol] = seq + COOLDOWN_BARS
+                    if gain < 0:
+                        self.loss_streak += 1
+                    else:
+                        self.loss_streak = 0
+                    self.entry_seq.pop(symbol, None)
+                    self.peak_gain.pop(symbol, None)
         for symbol in list(self.pending_exit):
             if symbol not in positions:
                 self.pending_exit.discard(symbol)
+                self.pending_exit_since.pop(symbol, None)
         # --- breadth gate ---
         if len(feats) < 4 or equity <= 0 or cash <= 0:
             return orders
@@ -216,32 +245,42 @@ class Bot:
         # A market-wide air pocket in the last 3 bars is not a pullback to
         # buy: stand aside until it stops falling, however strong a single
         # name looked on the 12-bar window.
-        if med_r3 < -0.012:
+        if med_r3 < -0.012 and not force_floor:
             return orders
-        fallback = elapsed >= 40 and self.order_count < 8
-        strong_fallback = elapsed >= 56 and self.order_count < 8
+        # Fallback starts earlier than it used to, but only when the
+        # executed-trade pace is actually behind: loosening the gate
+        # for a bot that is already trading normally would just add
+        # small, low-quality trades. force_floor (elapsed >= 58 and
+        # executed < 8) is the hard backstop and ignores the gate.
+        fallback = elapsed >= 32 and self.executed <= 3
+        strong_fallback = elapsed >= 48 and self.executed < 5
+        # The turning branch also needs the 6-bar median to have
+        # stopped falling hard: a 3-bar bounce inside a still-falling
+        # board is catching knives, not a capitulation rebound.
         gate = (breadth >= BREADTH_MIN and med_r6 > -0.001) or (
-            turn_breadth >= 0.71 and med_r3 > 0.001
+            turn_breadth >= 0.71 and med_r3 > 0.001 and med_r6 > -0.008
         )
-        if fallback:
+        if fallback or strong_fallback:
             gate = breadth >= 0.28 or strong_fallback
+        if force_floor:
+            gate = True
         if not gate:
             return orders
         drawdown = 0.0
         if self.peak_equity > 0:
             drawdown = 1.0 - equity / self.peak_equity
-        if drawdown > 0.07 and not strong_fallback:
+        if drawdown > 0.07 and not strong_fallback and not force_floor:
             return orders
         size_factor = 1.0
         if self.loss_streak >= 3:
             size_factor *= 0.55
         if drawdown > 0.04:
             size_factor *= 0.6
-        if fallback:
+        if fallback or force_floor:
             # Fallback trades exist to meet the minimum-trades
             # guardrail, not because the setup is good: keep them
             # small so a signal-free window costs little.
-            size_factor *= 0.3
+            size_factor *= 0.2
         candidates = []
         for symbol, f in feats.items():
             if symbol in held_after or symbol in positions:
@@ -249,12 +288,16 @@ class Bot:
             if seq < self.cooldown_until.get(symbol, -1):
                 continue
             rs = f["r12"] - med_r12
-            # Two entry shapes, both need the breadth gate above:
+            # Three entry shapes, all need the breadth gate above:
             # trend pullback: an established uptrend resting a few
             # percent below its 24-bar high; capitulation rebound: a
             # deep 24-bar drawdown that has started turning up together
-            # with the rest of the board. Buying strength at the high
-            # itself is deliberately not a shape.
+            # with the rest of the board; breakout: a strong name
+            # pressing its 24-bar high with the EMAs stacked, so a
+            # straight-line bull window is not watched from cash.
+            # Breakouts only fire when breadth itself is strong (not
+            # merely turning) and are capped smaller below, since
+            # buying the high pays full fee for the worst location.
             trend_ok = (
                 f["r24"] > 0.020
                 and f["r12"] > 0.010
@@ -266,29 +309,56 @@ class Bot:
                 and f["r3"] > 0.003
                 and f["r6"] > -0.005
                 and f["close"] > f["ema6"] * 0.998
+                and f["close"] > f["ema12"] * 0.99
             )
-            if strong_fallback:
+            # The extra filters keep this from chasing vertical
+            # spikes: the name must be resting just under its high
+            # (not printing it this bar), short-term momentum must be
+            # positive but not parabolic, and the whole board must be
+            # strong, not just this one name.
+            breakout_ok = (
+                f["r24"] > 0.030
+                and f["r12"] > 0.015
+                and 0.0 < f["r6"] < 0.040
+                and f["r3"] < 0.015
+                and -0.015 < f["pullback24"] < -0.002
+                and f["close"] > f["ema12"] > f["ema18"]
+                and breadth >= 0.71
+                and med_r6 > 0.0
+                and med_r12 > 0.010
+                and f["vol"] < 0.018
+            )
+            cap = MAX_WEIGHT
+            if force_floor:
+                ok = f["r6"] > -0.02
+            elif strong_fallback:
                 ok = f["r6"] > -0.01
             elif fallback:
                 ok = f["r12"] > -0.01 and f["close"] > f["ema18"] * 0.99
             else:
-                ok = (trend_ok or dip_ok) and f["vol"] < 0.028 and f["n"] >= 25
+                ok = (
+                    (trend_ok or dip_ok or breakout_ok)
+                    and f["vol"] < 0.028
+                    and f["n"] >= 25
+                )
+                if breakout_ok and not trend_ok and not dip_ok:
+                    cap = 0.15
             if not ok:
                 continue
             dip_bonus = min(0.06, max(0.0, -f["pullback24"] - 0.03)) * 0.5
             score = 2.0 * rs + f["r6"] + 0.5 * f["r3"] + dip_bonus
-            candidates.append((score, symbol, f))
+            candidates.append((score, symbol, f, cap))
         candidates.sort(key=lambda item: (-item[0], item[1]))
         slots = MAX_POSITIONS - len(held_after)
         new_buys = 0
-        for score, symbol, f in candidates:
+        for score, symbol, f, cap in candidates:
             if slots <= 0 or new_buys >= 2:
                 break
             # Square-root vol scaling: high-beta names still get a
             # meaningful slice for a rebound, without letting a quiet
             # name dominate just because it barely moves.
             weight = BASE_WEIGHT * math.sqrt(0.008 / f["vol"])
-            weight = max(0.12, min(MAX_WEIGHT, weight)) * size_factor
+            weight = max(min(0.12, cap), min(cap, weight)) * size_factor
             notional = int(equity * weight)
             notional = min(notional, int(cash * 0.98))
             room = int(equity * 0.235)
